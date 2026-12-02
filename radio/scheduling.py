@@ -138,7 +138,11 @@ class ResolvedEpisode:
     local_date: date | None        # regular-slot local date, None for pure overrides info
 
 
-def _active_rule(rules: list[SlotRule], episode_no: int) -> SlotRule:
+def active_rule(rules: list[SlotRule], episode_no: int) -> SlotRule:
+    """Latest rule whose ``valid_from_week`` is at or before ``episode_no``.
+
+    ``rules`` must be sorted by ``valid_from_week`` (ascending).
+    """
     active = rules[0]
     for rule in rules:
         if rule.valid_from_week <= episode_no:
@@ -146,6 +150,66 @@ def _active_rule(rules: list[SlotRule], episode_no: int) -> SlotRule:
         else:
             break
     return active
+
+
+def next_rule_start(rules: list[SlotRule], week: int) -> int | None:
+    """First rule boundary strictly after ``week``, or ``None``."""
+    starts = [r.valid_from_week for r in rules if r.valid_from_week > week]
+    return min(starts) if starts else None
+
+
+def resolve_episode(
+    show: ShowSpec,
+    rule: SlotRule,
+    episode_no: int,
+    override: EpisodeOverride | None,
+    tz: ZoneInfo,
+) -> ResolvedEpisode:
+    """Resolve one episode under ``rule``; overrides always win."""
+    local_day = episode_local_date(show.first_monday, episode_no, rule.weekday)
+    if override is not None:
+        if override.action == "cancel":
+            return ResolvedEpisode(episode_no, STATUS_CANCELLED, None, local_day)
+        if override.action == "reschedule":
+            if override.air_utc is None:
+                raise ValueError("reschedule override requires air_utc")
+            return ResolvedEpisode(episode_no, STATUS_RESCHEDULED,
+                                   to_utc_z(override.air_utc), local_day)
+        raise ValueError(f"unknown override action: {override.action!r}")
+
+    moment = resolve_local_wall(local_day, rule.hour, rule.minute, tz)
+    if moment is None:
+        return ResolvedEpisode(episode_no, STATUS_SKIPPED, None, local_day)
+    return ResolvedEpisode(episode_no, STATUS_SCHEDULED,
+                           moment.astimezone(timezone.utc), local_day)
+
+
+def build_episodes_range(
+    show: ShowSpec,
+    rules: list[SlotRule],
+    overrides: dict[int, EpisodeOverride],
+    first_episode: int,
+    last_episode: int,
+) -> list[ResolvedEpisode]:
+    """Resolve only episodes ``first_episode..last_episode`` (inclusive).
+
+    The range is clipped to ``1..show.num_weeks``.  Rules from earlier weeks
+    still determine the active slot, but no episode outside the range is
+    expanded.
+    """
+    if not rules:
+        raise ValueError("show must have at least one slot rule")
+    start = max(1, first_episode)
+    end = min(show.num_weeks, last_episode)
+    if start > end:
+        return []
+    tz = get_timezone(show.timezone)
+    ordered = sorted(rules, key=lambda r: r.valid_from_week)
+    return [
+        resolve_episode(show, active_rule(ordered, episode_no), episode_no,
+                        overrides.get(episode_no), tz)
+        for episode_no in range(start, end + 1)
+    ]
 
 
 def build_episodes(
@@ -157,35 +221,4 @@ def build_episodes(
 
     Overrides win over regular slots; regular slots honor DST gaps/fold.
     """
-    if not rules:
-        raise ValueError("show must have at least one slot rule")
-    tz = get_timezone(show.timezone)
-    ordered = sorted(rules, key=lambda r: r.valid_from_week)
-    result: list[ResolvedEpisode] = []
-    for episode_no in range(1, show.num_weeks + 1):
-        rule = _active_rule(ordered, episode_no)
-        local_day = episode_local_date(show.first_monday, episode_no, rule.weekday)
-        override = overrides.get(episode_no)
-        if override is not None:
-            if override.action == "cancel":
-                result.append(ResolvedEpisode(episode_no, STATUS_CANCELLED, None, local_day))
-                continue
-            if override.action == "reschedule":
-                if override.air_utc is None:
-                    raise ValueError("reschedule override requires air_utc")
-                result.append(
-                    ResolvedEpisode(episode_no, STATUS_RESCHEDULED,
-                                    to_utc_z(override.air_utc), local_day)
-                )
-                continue
-            raise ValueError(f"unknown override action: {override.action!r}")
-
-        moment = resolve_local_wall(local_day, rule.hour, rule.minute, tz)
-        if moment is None:
-            result.append(ResolvedEpisode(episode_no, STATUS_SKIPPED, None, local_day))
-        else:
-            result.append(
-                ResolvedEpisode(episode_no, STATUS_SCHEDULED,
-                                moment.astimezone(timezone.utc), local_day)
-            )
-    return result
+    return build_episodes_range(show, rules, overrides, 1, show.num_weeks)

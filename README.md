@@ -19,7 +19,7 @@ radio/
   schemas.py      # Pydantic 请求/响应模型
   seed.py         # /docs 演示数据（含美/欧 2026 两次 DST 切换）
   main.py         # FastAPI 路由
-tests/            # pytest + TestClient，17 个用例
+tests/            # pytest + TestClient，28 个用例（含增量重算/分界/范围外撞期）
 Dockerfile, docker-compose.yml
 ```
 
@@ -30,7 +30,7 @@ Dockerfile, docker-compose.yml
 | `shows` | 栏目：名称、IANA 时区、首周周一（任意日期自动归一到当周周一）、周数 |
 | `slot_rules` | 常规时段规则，`valid_from_week` 起生效；同栏目可多条，按周次取最新一条 |
 | `episode_overrides` | 单期安排：`reschedule`（固定 UTC 时刻）/ `cancel`（停播）/ `clear`（清除） |
-| `episodes` | **物化表**：每次编辑在同一事务内按该栏目重建，存最终状态与实际 UTC 时刻 |
+| `episodes` | **物化表**：增量维护，只有结果变化的期次会被改写，存最终状态与实际 UTC 时刻 |
 
 `episodes` 上的部分唯一索引保证同一时刻不可能有两期同时播出：
 
@@ -47,6 +47,15 @@ CREATE UNIQUE INDEX ux_episodes_air_utc
   应用层另有显式撞期预检查，返回带冲突明细的 `409`；唯一索引是并发下的硬兜底。
 - **单期优先、期号不变**：重建时先查 `episode_overrides`，命中即按 override 落位，
   常规时段再怎么改，被改期的那一期仍固定在约定 UTC 时刻，编号始终保留。
+- **改档只算受影响区间**：`PUT /shows/{id}/slot` 先落规则（即使时段值与上一档相同，
+  也保留这个 `valid_from_week` 作为后续改档的分界），再只重算
+  **该生效周起、到下一档规则生效前一周**（最多到栏目末周）的期次；
+  更早的周次和后续规则不动，`episodes` 里只删除并重插结果真正变化的期次（未变化的一行不动）。
+  语义与整表重建完全一致，只是不再从首周展开。
+- **撞期检查覆盖区间外**：新算出的时段会与整张节目单比对——本栏目区间外未变的期次、
+  本栏目单独改到期次（`rescheduled`，即便不在重算范围内），以及其它栏目。
+  只要有冲突就整笔 409 回退，`detail.pairs` 给出至少一对相撞节目的
+  `show_name`、`episode_no` 和 `air_utc`。
 
 ## 接口
 
@@ -54,7 +63,7 @@ CREATE UNIQUE INDEX ux_episodes_air_utc
 | --- | --- |
 | `POST /shows` | 建栏目，带首条常规时段 |
 | `GET /shows`、`GET /shows/{id}` | 栏目信息 |
-| `PUT /shows/{id}/slot` | 从 `valid_from_week` 起改常规时段（撞期 409，整笔回退） |
+| `PUT /shows/{id}/slot` | 从 `valid_from_week` 起改常规时段；只重算到下一档规则前（撞期 409，整笔回退） |
 | `GET /shows/{id}/slot-rules` | 查看常规时段规则 |
 | `PUT /shows/{id}/episodes/{n}` | 单期改到 UTC 时刻 / 停播 / 清除安排 |
 | `GET /shows/{id}/episodes` | 该栏目全部期号与落位（含 skipped/cancelled） |

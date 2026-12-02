@@ -28,8 +28,13 @@ from .scheduling import (
     ShowSpec,
     SlotRule,
     build_episodes,
+    build_episodes_range,
+    next_rule_start,
     to_iso_z,
 )
+
+# (status, air_utc ISO string or None, local_date ISO string or None)
+StoredEpisode = tuple[str, str | None, str | None]
 
 DEFAULT_DB_PATH = os.environ.get("RADIO_DB_PATH", "/data/radio.db")
 
@@ -123,7 +128,7 @@ def write_tx(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
 class CollisionError(Exception):
     """Raised when two episodes would occupy the same UTC instant."""
 
-    def __init__(self, conflicts: list[sqlite3.Row]):
+    def __init__(self, conflicts: list[dict]):
         self.conflicts = conflicts
         instants = sorted({row["air_utc"] for row in conflicts})
         super().__init__(
@@ -175,6 +180,91 @@ def _load_overrides(conn: sqlite3.Connection, show_id: int) -> dict[int, Episode
     }
 
 
+def _stored(episode) -> StoredEpisode:  # ResolvedEpisode -> DB tuple
+    return (
+        episode.status,
+        to_iso_z(episode.air_utc) if episode.air_utc else None,
+        episode.local_date.isoformat() if episode.local_date else None,
+    )
+
+
+def _load_episode_rows(
+    conn: sqlite3.Connection, show_id: int, first: int, last: int,
+) -> dict[int, StoredEpisode]:
+    rows = conn.execute(
+        "SELECT episode_no, status, air_utc, local_date FROM episodes "
+        "WHERE show_id = ? AND episode_no BETWEEN ? AND ?",
+        (show_id, first, last),
+    ).fetchall()
+    return {
+        r["episode_no"]: (r["status"], r["air_utc"], r["local_date"])
+        for r in rows
+    }
+
+
+def _detect_collisions(
+    conn: sqlite3.Connection,
+    show_id: int,
+    new_rows: dict[int, StoredEpisode],
+    first: int,
+    last: int | None,
+) -> list[dict]:
+    """Find every on-air instant that is not unique after this edit.
+
+    ``new_rows`` are the *prospective* values for episodes ``first..last``
+    (``last=None`` means no upper bound).  Comparison is against the whole
+    visible schedule: the show's own unchanged or individually rescheduled
+    rows outside that range, and every other show.
+    Returns every participant of each clashing instant.
+    """
+    show_name = _show_name(conn, show_id)
+    participants: dict[str, list[dict]] = {}
+
+    def add(instant: str, ref_show: int, ref_name: str,
+            episode_no: int, status: str) -> None:
+        participants.setdefault(instant, []).append({
+            "show_id": ref_show,
+            "show_name": ref_name,
+            "episode_no": episode_no,
+            "status": status,
+            "air_utc": instant,
+        })
+
+    for episode_no, (status, instant, _) in new_rows.items():
+        if instant is not None:
+            add(instant, show_id, show_name, episode_no, status)
+
+    instants = sorted(participants)
+    if not instants:
+        return []
+    # Stored on-air rows are unique per instant (partial unique index) and the
+    # range being replaced is excluded; anything found here is a real clash.
+    # Chunk the IN list to stay well below SQLite's bound-variable limit for
+    # long-running shows.
+    for offset in range(0, len(instants), 500):
+        chunk = instants[offset:offset + 500]
+        placeholders = ",".join("?" for _ in chunk)
+        for row in conn.execute(
+            f"SELECT e.show_id, s.name AS show_name, e.episode_no, e.status, e.air_utc "
+            f"FROM episodes e JOIN shows s ON s.id = e.show_id "
+            f"WHERE e.air_utc IN ({placeholders}) "
+            f"AND NOT (e.show_id = ? AND e.episode_no >= ? "
+            f"         AND (? IS NULL OR e.episode_no <= ?))",
+            (*chunk, show_id, first, last, last),
+        ).fetchall():
+            add(row["air_utc"], row["show_id"], row["show_name"],
+                row["episode_no"], row["status"])
+
+    return [row for instant in instants
+            if len(participants[instant]) > 1
+            for row in participants[instant]]
+
+
+def _show_name(conn: sqlite3.Connection, show_id: int) -> str:
+    row = conn.execute("SELECT name FROM shows WHERE id = ?", (show_id,)).fetchone()
+    return row["name"] if row is not None else str(show_id)
+
+
 def rebuild_episodes(conn: sqlite3.Connection, show_id: int) -> None:
     """Re-materialise a show's episodes and detect same-instant collisions.
 
@@ -185,49 +275,101 @@ def rebuild_episodes(conn: sqlite3.Connection, show_id: int) -> None:
     show = _load_show(conn, show_id)
     rules = _load_rules(conn, show_id)
     overrides = _load_overrides(conn, show_id)
-    episodes = build_episodes(show, rules, overrides)
-
-    # Explicit pre-check so the API can return a descriptive 409.  The partial
-    # unique index remains the hard guarantee against races.  Duplicates can be
-    # cross-show (an existing row of another show) or within the rebuilt show
-    # itself (e.g. two rescheduled episodes pinned to one instant).
-    on_air = [e for e in episodes if e.air_utc is not None]
-    first_seen: dict[str, int] = {}
-    conflicts: list[dict] = []
-    for episode in on_air:
-        ts = to_iso_z(episode.air_utc)
-        if ts in first_seen:
-            conflicts.append({
-                "show_id": show_id, "episode_no": episode.episode_no,
-                "status": episode.status, "air_utc": ts,
-            })
-        else:
-            first_seen[ts] = episode.episode_no
-    instants = list(first_seen.keys())
-    if instants:
-        placeholders = ",".join("?" for _ in instants)
-        conflicts.extend(
-            dict(row) for row in conn.execute(
-                f"SELECT show_id, episode_no, status, air_utc FROM episodes "
-                f"WHERE air_utc IN ({placeholders}) AND show_id <> ?",
-                (*instants, show_id),
-            ).fetchall()
-        )
-    if conflicts:
-        raise CollisionError(conflicts)
-
+    target = {e.episode_no: _stored(e)
+              for e in build_episodes(show, rules, overrides)}
+    _validate(conn, show_id, target, 1, show.num_weeks)
     conn.execute("DELETE FROM episodes WHERE show_id = ?", (show_id,))
+    _insert(conn, show_id, target)
+
+
+def recompute_from_rule(
+    conn: sqlite3.Connection, show_id: int, valid_from_week: int,
+) -> int:
+    """Recompute just the weeks governed by the rule starting ``valid_from_week``.
+
+    The affected range starts at that week and ends right before the next rule
+    boundary (a later rule re-establishes its own slot), capped at the show's
+    last week.  Earlier weeks are never expanded.  Returns changed row count.
+    """
+    last = episode_end_week(conn, show_id, valid_from_week)
+    return rebuild_episodes_from(conn, show_id, valid_from_week, last)
+
+
+def _insert(conn: sqlite3.Connection, show_id: int,
+            rows: dict[int, StoredEpisode]) -> None:
     conn.executemany(
         "INSERT INTO episodes (show_id, episode_no, status, air_utc, local_date) "
         "VALUES (?, ?, ?, ?, ?)",
-        [
-            (
-                show_id,
-                e.episode_no,
-                e.status,
-                to_iso_z(e.air_utc) if e.air_utc else None,
-                e.local_date.isoformat() if e.local_date else None,
-            )
-            for e in episodes
-        ],
+        [(show_id, episode_no, *stored)
+         for episode_no, stored in sorted(rows.items())],
     )
+
+
+def _validate(conn: sqlite3.Connection, show_id: int,
+              new_rows: dict[int, StoredEpisode], first: int,
+              last: int | None) -> None:
+    """Raise :class:`CollisionError` if the prospective rows clash with anything.
+
+    Covers duplicates inside ``new_rows`` and collisions with any stored
+    on-air row outside ``[first, last]`` -- the same show's untouched or
+    individually rescheduled episodes, and every other show.
+    """
+    conflicts = _detect_collisions(conn, show_id, new_rows, first, last)
+    if conflicts:
+        raise CollisionError(conflicts)
+
+
+def rebuild_episodes_from(
+    conn: sqlite3.Connection,
+    show_id: int,
+    first_episode: int,
+    last_episode: int | None = None,
+) -> int:
+    """Recompute only ``first_episode..last_episode`` and write changed rows.
+
+    Semantics do not depend on which weeks are recomputed: the result is the
+    same as a full rebuild, only cheaper.  ``last_episode`` defaults to the
+    show's final week.  Returns the number of episode rows actually changed
+    (0 is common when a rule boundary keeps the same slot).
+    """
+    show = _load_show(conn, show_id)
+    first = max(1, first_episode)
+    last = show.num_weeks if last_episode is None else min(show.num_weeks, last_episode)
+    if first > show.num_weeks or first > last:
+        return 0
+
+    rules = _load_rules(conn, show_id)
+    overrides = _load_overrides(conn, show_id)
+    episodes = build_episodes_range(show, rules, overrides, first, last)
+    target = {e.episode_no: _stored(e) for e in episodes}
+
+    _validate(conn, show_id, target, first, last)
+    current = _load_episode_rows(conn, show_id, first, last)
+
+    changed = {
+        episode_no: stored
+        for episode_no, stored in target.items()
+        if current.get(episode_no) != stored
+    }
+    if changed:
+        conn.executemany(
+            "DELETE FROM episodes WHERE show_id = ? AND episode_no = ?",
+            [(show_id, episode_no) for episode_no in changed],
+        )
+        _insert(conn, show_id, changed)
+    return len(changed)
+
+
+def episode_end_week(
+    conn: sqlite3.Connection, show_id: int, valid_from_week: int,
+) -> int | None:
+    """Inclusive last week affected by the rule at ``valid_from_week``.
+
+    ``None`` when the rule runs past the show's final week, so callers can
+    clamp to the end after loading the show.  Exposed for tests and callers
+    that need the recompute window without expanding it.
+    """
+    boundary = next_rule_start(_load_rules(conn, show_id), valid_from_week)
+    if boundary is None:
+        return None
+    return boundary - 1

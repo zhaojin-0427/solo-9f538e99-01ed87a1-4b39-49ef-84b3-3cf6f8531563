@@ -11,7 +11,7 @@ from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import RedirectResponse
 
 from . import db
-from .db import CollisionError, connect, rebuild_episodes, write_tx
+from .db import CollisionError, connect, write_tx
 from .schemas import (
     EpisodeOut,
     OverrideUpsert,
@@ -99,7 +99,10 @@ def create_show(payload: ShowCreate,
                 "VALUES (?, 1, ?, ?, ?)",
                 (show_id, payload.weekday_number, payload.hour, payload.minute),
             )
-            rebuild_episodes(conn, show_id)
+            try:
+                db.rebuild_episodes(conn, show_id)
+            except CollisionError as exc:
+                raise HTTPException(status_code=409, detail=_conflict_detail(exc))
     except sqlite3.IntegrityError as exc:
         _raise_integrity(exc)
     return _get_show(conn, show_id)
@@ -141,6 +144,9 @@ def update_slot(show_id: int, payload: SlotUpdate,
         raise HTTPException(422, "valid_from_week must be >= 1")
     try:
         with write_tx(conn):
+            # Always persist the boundary, even when the slot values are equal
+            # to the previous rule: this week stays the reference point for
+            # later edits that start before or after it.
             conn.execute(
                 "INSERT INTO slot_rules (show_id, valid_from_week, weekday, hour, minute) "
                 "VALUES (?, ?, ?, ?, ?) "
@@ -149,10 +155,11 @@ def update_slot(show_id: int, payload: SlotUpdate,
                 (show_id, payload.valid_from_week,
                  payload.weekday_number, payload.hour, payload.minute),
             )
-            try:
-                rebuild_episodes(conn, show_id)
-            except CollisionError as exc:
-                raise HTTPException(status_code=409, detail=_conflict_detail(exc))
+            # Only weeks at or after this boundary can change, and only until
+            # the next rule (if any) takes over.  A later rule is untouched.
+            db.recompute_from_rule(conn, show_id, payload.valid_from_week)
+    except CollisionError as exc:
+        raise HTTPException(status_code=409, detail=_conflict_detail(exc))
     except sqlite3.IntegrityError as exc:
         _raise_integrity(exc)
     return list_slot_rules(show_id, conn)
@@ -208,7 +215,7 @@ def upsert_override(show_id: int, episode_no: int, payload: OverrideUpsert,
                     (show_id, episode_no, payload.action, air_utc, payload.note),
                 )
             try:
-                rebuild_episodes(conn, show_id)
+                db.rebuild_episodes(conn, show_id)
             except CollisionError as exc:
                 raise HTTPException(status_code=409, detail=_conflict_detail(exc))
     except sqlite3.IntegrityError as exc:
@@ -294,11 +301,31 @@ def _with_utc(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _conflict_detail(exc: CollisionError) -> dict[str, Any]:
+    conflicts = [dict(row) for row in exc.conflicts]
     return {
         "error": "collision",
         "message": str(exc),
-        "conflicts": [dict(row) for row in exc.conflicts],
+        "conflicts": conflicts,
+        "pairs": _conflict_pairs(conflicts),
     }
+
+
+def _conflict_pairs(conflicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group the clashing rows per UTC instant and expose readable pairs."""
+    by_instant: dict[str, list[dict[str, Any]]] = {}
+    for row in conflicts:
+        by_instant.setdefault(row["air_utc"], []).append(row)
+    pairs: list[dict[str, Any]] = []
+    for instant in sorted(by_instant):
+        rows = by_instant[instant]
+        for i in range(len(rows)):
+            for j in range(i + 1, len(rows)):
+                pairs.append({
+                    "air_utc": instant,
+                    "a": rows[i],
+                    "b": rows[j],
+                })
+    return pairs
 
 
 def _raise_integrity(exc: sqlite3.IntegrityError) -> None:
